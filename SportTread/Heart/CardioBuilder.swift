@@ -25,18 +25,18 @@ enum CardioPlan {
             let p = min(max(progress, 0), 1)
             return low + 3 + Int((Double(high - low - 6) * p).rounded())
         }
-
-        /// Incline to add when the person slows down by `mph` by hand, to keep the effort: the heart-rate cost of the
-        /// speed divided by the cost of a percent of incline (from the fitness test, else 6% per mph), in half percents.
-        static func compensation(slowedBy mph: Double, model: FitnessModel?) -> Double {
-            guard mph > 0.05 else { return 0 }
-            var ratio = 6.0
-            if let model, !model.isNoisy, model.perMph > 1, model.perIncline > 0.5 {
-                ratio = min(max(model.perMph / model.perIncline, 2), 10)
-            }
-            return (mph * ratio * 2).rounded() / 2
-        }
         var text: String { "\(low)–\(high) bpm" }
+    }
+
+    /// Incline to add when the person slows down by `mph` by hand, to keep the effort: the heart-rate cost of the
+    /// speed divided by the cost of a percent of incline (from the fitness test, else 6% per mph), in half percents.
+    static func compensation(slowedBy mph: Double, model: FitnessModel?) -> Double {
+        guard mph > 0.05 else { return 0 }
+        var ratio = 6.0
+        if let model, !model.isNoisy, model.perMph > 1, model.perIncline > 0.5 {
+            ratio = min(max(model.perMph / model.perIncline, 2), 10)
+        }
+        return (mph * ratio * 2).rounded() / 2
     }
 
     /// The range of a zone, in whole beats.
