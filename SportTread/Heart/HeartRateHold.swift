@@ -13,6 +13,8 @@ struct HeartRateHold {
         case speed = "Speed"
         case incline = "Incline"
         case both = "Both"
+        /// Climbs the incline first (up to 6%), then adds speed; comes back down the same way
+        case smart = "Smart"
 
         var id: String { rawValue }
     }
@@ -32,6 +34,10 @@ struct HeartRateHold {
 
     var target: Int
     var control: Control
+    /// How far from the target the heart rate may be before anything moves (3 bpm; half the range for a cardio range)
+    var band: Double
+    /// Looks at where the heart rate is heading: no step when it is already coming back into the band by itself
+    var anticipate: Bool
     private(set) var speedOffset = 0.0
     private(set) var inclineOffset = 0.0
     private var lastAdjust = Date.distantPast
@@ -39,9 +45,26 @@ struct HeartRateHold {
     private var window: [(at: Date, bpm: Int)] = []
     private var lastReadingAt = Date.distantPast
 
-    init(target: Int, control: Control) {
+    init(target: Int, control: Control, band: Double = 3, anticipate: Bool = false) {
         self.target = target
         self.control = control
+        self.band = max(3, band)
+        self.anticipate = anticipate
+    }
+
+    /// Beats per second the heart rate is changing by over the last 20 seconds (newest half against oldest half), or nil.
+    func trend(now: Date) -> Double? {
+        let recent = window.filter { now.timeIntervalSince($0.at) <= 20 }
+        guard recent.count >= 8 else { return nil }
+        let half = recent.count / 2
+        let older = Array(recent.prefix(half))
+        let newer = Array(recent.suffix(half))
+        let olderBpm = Double(older.reduce(0) { $0 + $1.bpm }) / Double(older.count)
+        let newerBpm = Double(newer.reduce(0) { $0 + $1.bpm }) / Double(newer.count)
+        let olderAt = older.reduce(0.0) { $0 + $1.at.timeIntervalSince1970 } / Double(older.count)
+        let newerAt = newer.reduce(0.0) { $0 + $1.at.timeIntervalSince1970 } / Double(newer.count)
+        guard newerAt - olderAt > 3 else { return nil }
+        return (newerBpm - olderBpm) / (newerAt - olderAt)
     }
 
     /// Feed every new reading (readings with an old or repeated time stamp are ignored).
@@ -77,7 +100,13 @@ struct HeartRateHold {
         guard signalFresh else { return .warn("Heart-rate signal lost. Holding the current speed and incline.") }
         guard now >= pausedUntil, let bpm = smoothed(now: now) else { return .none }
         let error = bpm - Double(target)
-        guard abs(error) > 3 else { return .none }
+        guard abs(error) > band else { return .none }
+        if anticipate, abs(error) <= band + 12, let slope = trend(now: now) {
+            // The heart is slow to follow a change: if it is already heading back into the band, wait
+            let projected = bpm + slope * 25
+            if error < 0, projected >= Double(target) - band { return .none }
+            if error > 0, projected <= Double(target) + band { return .none }
+        }
         let period: TimeInterval = control == .incline ? 30 : 15
         guard now.timeIntervalSince(lastAdjust) >= period else { return .none }
 
@@ -111,6 +140,15 @@ struct HeartRateHold {
                 if inclineRoom() { changeIncline = true } else if speedRoom() { changeSpeed = true }
             } else {
                 if speedRoom() { changeSpeed = true } else if inclineRoom() { changeIncline = true }
+            }
+        case .smart:
+            if up {
+                if inclineNow < 6 - 0.001, inclineRoom() { changeIncline = true } else if speedRoom() { changeSpeed = true } else if inclineRoom() { changeIncline = true }
+            } else {
+                if inclineNow > 6 + 0.001, inclineRoom() { changeIncline = true }
+                else if speedOffset > 0.001, speedRoom() { changeSpeed = true }
+                else if inclineRoom() { changeIncline = true }
+                else if speedRoom() { changeSpeed = true }
             }
         }
         guard changeSpeed || changeIncline else {

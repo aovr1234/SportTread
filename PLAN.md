@@ -489,3 +489,11 @@ The app adapts to the user's physiology, with full flexibility. Code computes an
 - Background link: every Bluetooth wake-up (the treadmill's messages and the heart-rate sensor's readings, one a second) sends up to two poll messages when the loop has been quiet for 0.8 s; the watchdog does not blame the treadmill for time the app was suspended. This could not be tested here: whether it stops the drops must be read from the log ('Background polling' lines and the drop lines).
 - A noisy fitness result is shown but not saved; fitness tests are left out of the comfortable speed and the coach's recent workouts.
 - Live edits: the log records what was applied, the next steps, undo taps, and at each step start whether it matches the last edit.
+
+### Fix 55: cardio builder [built 0.11.0] (2026-12-08)
+- Treadmill tab button opens a sheet: a heart-rate range (a zone or a custom range), a length, what moves (Smart, Speed, Incline, Both), Push me, Allow jogging speeds.
+- The workout is a 5-minute warm-up, one main part and a 4-minute cool-down. The existing heart-rate hold works on the main part, with a dead band of a quarter of the range (at least 3 bpm), its own limits (walking speeds unless jogging is allowed, incline up to 10% under the speed cap) and anticipation (no step when the heart is already heading back into the band, judged from the last 20 s).
+- Smart: climbs the incline first (to 6%), then speed, and comes back down the same way. If the person slows down by hand, incline is added (the test's bpm-per-mph over bpm-per-% when there is one, else 6% per mph) to keep the effort.
+- Push me: the aim rises from the lower part of the range to just under the top over the main part, so each session asks a little more.
+- Starting point: from the fitness test when there is a good one (walking speed up to the walk limit, then incline), else the comfortable speed flat.
+- Stop guard: 3 s above 92% of the maximum skips to the cool-down. Not done: relaunch recovery restores the plan but not the hold; time-in-range is not counted; the AI is not used in the live loop yet.

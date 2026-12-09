@@ -82,6 +82,13 @@ final class WorkoutRunner: ObservableObject {
 
     // Heart-rate hold: moves speed and/or incline in small steps on top of the plan to keep the heart near a target
     private var holdEngine: HeartRateHold?
+    // Cardio builder: a range to keep, "push me" (the aim rises through the main part), a stop guard and its own limits
+    private var cardioPush = false
+    private var cardioGuard = StopGuard()
+    private var cardioGuardAt: Date?
+    private var holdLimitsOverride: HeartRateHold.Limits?
+    @Published private(set) var cardio: CardioPlan.Target?
+    @Published private(set) var cardioNote: String?
 
     // Zone watch: suggests harder or easier when the heart rate stays outside a zone (fix 44)
     private var zoneEngine: ZoneWatch?
@@ -195,6 +202,10 @@ final class WorkoutRunner: ObservableObject {
         holdEngine = nil
         holdTarget = nil
         holdStatus = ""
+        cardio = nil
+        cardioNote = nil
+        cardioPush = false
+        holdLimitsOverride = nil
         zoneEngine = nil
         watchZone = nil
         calibration = nil
@@ -285,12 +296,28 @@ final class WorkoutRunner: ObservableObject {
     func adjustSpeed(to mph: Double) {
         let value = (mph * 10).rounded() / 10
         guard isActive, (TreadmillController.minMph...TreadmillController.maxMph).contains(value) else { return }
+        let before = treadmill.speedMph ?? value
         treadmill.setSpeed(value)
         recordSpeedChange(to: value, source: "in the app")
         commandedAt = Date()
         if holdEngine != nil, let step = currentStep, !SafetyCheck.isEndStep(step) {
             holdEngine?.userChanged(at: Date())
             holdEngine?.rebase(speedOffset: value - step.mph)  // the new value is the starting point
+            // Smart cardio: slowing down by hand adds incline so the effort stays up
+            if cardio != nil, holdControl == .smart, value < before - 0.05, let engine = holdEngine {
+                let extra = CardioPlan.compensation(slowedBy: before - value, model: FitnessModel.latest)
+                let current = engine.effectiveIncline(base: step.incline)
+                let cap = min(holdLimits.maxIncline, SafetyCheck.inclineCap(forMph: value))
+                let steep = min(current + extra, cap)
+                if steep > current + 0.001 {
+                    treadmill.setIncline(steep)
+                    recordInclineChange(to: steep, source: "added by the cardio builder")
+                    holdEngine?.rebase(inclineOffset: steep - step.incline)
+                    expectedIncline = steep
+                    setHoldStatus(String(format: "You slowed down: +%.1f%% incline (now %.1f%%)", steep - current, steep))
+                    dlog(String(format: "Cardio builder: slowed by hand %.1f to %.1f mph, incline %.1f to %.1f%%", before, value, current, steep))
+                }
+            }
         }
     }
 
@@ -311,6 +338,7 @@ final class WorkoutRunner: ObservableObject {
     /// The limits the hold keeps to: up to half a mph above the workout's top planned speed, up to 2% above its
     /// steepest incline, never beyond the treadmill's own range or the speed and incline cap.
     private var holdLimits: HeartRateHold.Limits {
+        if let holdLimitsOverride { return holdLimitsOverride }
         let topMph = max(workout?.maxMph ?? 3, currentStep?.mph ?? 0)
         let topIncline = max(workout?.maxIncline ?? 0, currentStep?.incline ?? 0)
         return HeartRateHold.Limits(
@@ -337,9 +365,37 @@ final class WorkoutRunner: ObservableObject {
         dlog("Heart-rate hold changed: target \(target) bpm, moving \(control.rawValue.lowercased())")
     }
 
+    /// Starts the cardio builder: a warm-up, a long main part held in the heart-rate range, a cool-down.
+    func startCardio(minutes: Int, target: CardioPlan.Target, control: HeartRateHold.Control, push: Bool, allowJog: Bool) {
+        guard treadmill.isReady, !isActive else { return }
+        let profile = BodyProfile.stored
+        let limits = profile.speedLimits
+        let comfortable = TemplateCoach.baseSpeed(history: [], heightInches: profile.heightInches, personal: profile.personalSpeeds)
+        let point = CardioPlan.startingPoint(target: target.mid, model: FitnessModel.latest, limits: limits,
+                                             comfortable: comfortable, allowJog: allowJog)
+        start(CardioPlan.workout(minutes: minutes, target: target, start: point))
+        guard isActive else { return }
+        holdLimitsOverride = CardioPlan.holdLimits(limits: limits, allowJog: allowJog, maxIncline: TreadmillController.maxIncline)
+        let aim = push ? target.pushTarget(progress: 0) : target.mid
+        holdEngine = HeartRateHold(target: aim, control: control, band: target.band, anticipate: true)
+        holdTarget = aim
+        holdControl = control
+        cardio = target
+        cardioPush = push
+        cardioGuard = StopGuard()
+        cardioGuardAt = nil
+        holdStatus = "Cardio: keeping \(target.text)"
+        dlog(String(format: "Cardio builder: %d min, range %@, moving %@, push me %@, start %.1f mph at %g%%, limits %.1f–%.1f mph, up to %g%%",
+                    minutes, target.text, control.rawValue.lowercased(), push ? "on" : "off", point.mph, point.incline,
+                    holdLimitsOverride?.minMph ?? 0, holdLimitsOverride?.maxMph ?? 0, holdLimitsOverride?.maxIncline ?? 0))
+    }
+
     func stopHold() {
         guard holdTarget != nil else { return }
         holdEngine = nil
+        cardio = nil
+        cardioPush = false
+        holdLimitsOverride = nil
         holdTarget = nil
         holdStatus = ""
         dlog("Heart-rate hold off")
@@ -518,16 +574,38 @@ final class WorkoutRunner: ObservableObject {
         defer { holdEngine = engine }
         let reading = treadmill.heartRateProvider?()
         if let reading { engine.add(bpm: reading.bpm, at: reading.at) }
+        // Cardio builder: stop for the cool-down if the heart rate reaches 92% of the maximum
+        if let range = cardio, let maxBpm = BodyProfile.stored.maxHeartRate, let reading, reading.at != cardioGuardAt {
+            cardioGuardAt = reading.at
+            if cardioGuard.update(bpm: reading.bpm, at: reading.at, maxBpm: maxBpm), !isInCoolDown {
+                cardioNote = "Cooling down early: your heart rate reached 92% of your estimated maximum."
+                dlog("Cardio builder (\(range.text)): heart rate \(reading.bpm) reached 92% of \(maxBpm); skipping to the cool-down")
+                jumpToCoolDown()
+                return
+            }
+        }
         if SafetyCheck.isEndStep(step) {
-            setHoldStatus("Heart-rate hold waits for the main part")
+            setHoldStatus(cardio != nil ? (isInCoolDown ? "Cool-down" : "Warming up for the cardio range") : "Heart-rate hold waits for the main part")
             return
+        }
+        // "Push me": the aim rises through the main part, inside the range
+        if let range = cardio, cardioPush {
+            let aim = range.pushTarget(progress: stepProgress)
+            if aim != engine.target {
+                engine.target = aim
+                holdTarget = aim
+            }
         }
         let limits = holdLimits
         let fresh = reading.map { now.timeIntervalSince($0.at) < 5 } ?? false
         switch engine.evaluate(now: now, baseMph: step.mph, baseIncline: step.incline, limits: limits, signalFresh: fresh) {
         case .none:
             let nowText = engine.smoothed(now: now).map { ", now \(Int($0.rounded()))" } ?? ""
-            setHoldStatus("Holding \(engine.target) bpm\(nowText)")
+            if let range = cardio {
+                setHoldStatus("Cardio \(range.text), aim \(engine.target)\(nowText)")
+            } else {
+                setHoldStatus("Holding \(engine.target) bpm\(nowText)")
+            }
         case .warn(let text):
             setHoldStatus(text)
         case .change(let speed, let incline, let text):
@@ -1096,6 +1174,9 @@ final class WorkoutRunner: ObservableObject {
         holdEngine = nil
         holdTarget = nil
         holdStatus = ""
+        cardio = nil
+        cardioPush = false
+        holdLimitsOverride = nil
         zoneEngine = nil
         watchZone = nil
         if let test = calibration { finishCalibration(test) }

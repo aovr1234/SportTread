@@ -106,7 +106,9 @@ struct WorkoutLiveView: View {
     private var statusText: String {
         switch runner.phase {
         case .starting: "Starting…"
-        case .running: runner.holdTarget != nil && !runner.holdStatus.isEmpty ? runner.holdStatus : "Running"
+        case .running:
+            runner.cardioNote
+                ?? (runner.holdTarget != nil && !runner.holdStatus.isEmpty ? runner.holdStatus : "Running")
         case .paused(let reason): reason
         case .finished: "Done"
         case .idle: ""

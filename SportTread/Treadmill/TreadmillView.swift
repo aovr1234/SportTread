@@ -8,6 +8,8 @@ struct TreadmillView: View {
     @State private var toastID = UUID()
     @State private var countdown: Int?
     @State private var countdownTask: Task<Void, Never>?
+    @State private var showCardio = false
+    @EnvironmentObject private var runner: WorkoutRunner
 
     var body: some View {
         NavigationStack {
@@ -24,6 +26,18 @@ struct TreadmillView: View {
                 }
 
                 statsLine
+                if treadmill.isReady, !runner.isActive {
+                    Button {
+                        showCardio = true
+                    } label: {
+                        Label("Cardio builder: keep my heart rate in a range", systemImage: "heart.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .glassCard(cornerRadius: 22, tint: Theme.lime)
+                    }
+                    .buttonStyle(.plain)
+                }
                 bottomBar
             }
             .padding(.horizontal)
@@ -50,6 +64,9 @@ struct TreadmillView: View {
             }
             .onChange(of: treadmill.lastSessionSummary) { _, summary in
                 if let summary, !treadmill.sessionActive { show("Session saved: \(summary)", seconds: 6) }
+            }
+            .sheet(isPresented: $showCardio) {
+                CardioBuilderView()
             }
             .sheet(item: $treadmill.lastSessionEntry) { entry in
                 SessionSummarySheet(entry: entry)

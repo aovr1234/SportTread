@@ -717,6 +717,80 @@ check(FitnessModel.latest != nil && UserDefaults.standard.integer(forKey: BodyPr
 FitnessModel.forget()
 check(FitnessModel.latest == nil && UserDefaults.standard.integer(forKey: BodyProfile.restingKey) == 0, "forgetting clears the result and the resting rate")
 
+// Cardio builder (fix 55): a heart-rate range kept by the hold, smart control, push me, slowing down by hand
+let cardioZones = HeartZones(maxBpm: 180, restingBpm: 60)
+let cardioZone2 = CardioPlan.target(zone: 2, zones: cardioZones)
+check(cardioZone2 == CardioPlan.Target(low: 132, high: 144), "zone 2 of 180 / 60 should be 132-144, got \(cardioZone2)")
+check(cardioZone2.band == 3 && CardioPlan.Target(low: 120, high: 160).band == 10, "band is a quarter of the range, at least 3")
+var pushAims: [Int] = []
+for step in 0...10 { pushAims.append(CardioPlan.Target(low: 120, high: 150).pushTarget(progress: Double(step) / 10)) }
+check(pushAims.first == 123 && pushAims.last == 147 && pushAims == pushAims.sorted(), "push me should rise from 123 to 147, got \(pushAims)")
+check(CardioPlan.Target(low: 130, high: 136).pushTarget(progress: 0.9) == 133, "a narrow range stays on its middle")
+check(CardioPlan.compensation(slowedBy: 0.5, model: nil) == 3.0 && CardioPlan.compensation(slowedBy: 0.0, model: nil) == 0, "slowing by 0.5 mph adds 3% without a model")
+let cardioModel = FitnessModel(date: Date(), restingBpm: 60, maxBpm: 180, base: 50, perMph: 25, perIncline: 4, r2: 0.95, points: [])
+check(CardioPlan.compensation(slowedBy: 0.4, model: cardioModel) == 2.5, "0.4 mph slower with 25 bpm per mph and 4 per % adds 2.5%, got \(CardioPlan.compensation(slowedBy: 0.4, model: cardioModel))")
+let cardioStart = CardioPlan.startingPoint(target: 140, model: cardioModel, limits: .standard, comfortable: 3.0)
+check(cardioStart.mph == 3.6 && cardioStart.incline == 0, "the test says 140 bpm settles at 3.6 mph, got \(cardioStart)")
+let cardioHigh = CardioPlan.startingPoint(target: 140, model: cardioModel, limits: mine.speedLimits, comfortable: 2.7)
+check(abs(cardioHigh.mph - 3.4) < 1e-9 && cardioHigh.incline > 0.9 && cardioHigh.incline < 2.1, "a target beyond the walking speeds should climb: \(cardioHigh)")
+let cardioPlain = CardioPlan.startingPoint(target: 140, model: nil, limits: .standard, comfortable: 2.7)
+check(cardioPlain.mph == 2.7 && cardioPlain.incline == 0, "without a test, start at the comfortable speed flat")
+for minutes in [15, 30, 45, 90] {
+    let cardioWorkout = CardioPlan.workout(minutes: minutes, target: cardioZone2, start: (3.0, 0))
+    check(cardioWorkout.totalSeconds == minutes * 60 && cardioWorkout.problems.isEmpty, "cardio workout \(minutes) min total \(cardioWorkout.totalSeconds)")
+    check(cardioWorkout.steps.count == 3 && SafetyCheck.isEndStep(cardioWorkout.steps[0]) && !SafetyCheck.isEndStep(cardioWorkout.steps[1]) && SafetyCheck.isEndStep(cardioWorkout.steps[2]),
+          "the hold must work on the main part only: \(cardioWorkout.steps.map(\.label))")
+}
+let cardioLimits = CardioPlan.holdLimits(limits: mine.speedLimits, allowJog: false, maxIncline: 10)
+check(abs(cardioLimits.maxMph - 3.4) < 1e-9 && cardioLimits.maxIncline == 10 && CardioPlan.holdLimits(limits: mine.speedLimits, allowJog: true, maxIncline: 15).maxMph == 5.6 && CardioPlan.holdLimits(limits: mine.speedLimits, allowJog: true, maxIncline: 15).maxIncline == 10,
+      "cardio hold limits")
+
+// Smart control goes up the incline first, then speed; it holds a simulated heart in the range
+let smartStart = Date(timeIntervalSince1970: 6_000_000)
+var smartHold = HeartRateHold(target: 140, control: .smart, band: 3.5, anticipate: true)
+for second in 1...12 { smartHold.add(bpm: 100, at: smartStart.addingTimeInterval(Double(second))) }
+if case .change(let ds, let di, _) = smartHold.evaluate(now: smartStart.addingTimeInterval(12), baseMph: 3.0, baseIncline: 0, limits: wide, signalFresh: true) {
+    check(ds == 0 && di > 0, "smart should add incline first, got speed \(ds) incline \(di)")
+} else {
+    check(false, "smart did nothing with a heart rate 40 under the target")
+}
+func simulateCardio(target: Int, band: Double, push: CardioPlan.Target?, seconds: Int) -> (bpm: Double, mph: Double, incline: Double, outside: Int) {
+    var hold = HeartRateHold(target: target, control: .smart, band: band, anticipate: true)
+    var bpm = 118.0
+    var mph = 3.0
+    var incline = 0.0
+    var outside = 0
+    let start = Date(timeIntervalSince1970: 7_000_000)
+    for second in 1...seconds {
+        let now = start.addingTimeInterval(Double(second))
+        bpm += (70 + 25 * (mph - 1) + 4 * incline - bpm) / 30
+        hold.add(bpm: Int(bpm.rounded()), at: now)
+        if let push { hold.target = push.pushTarget(progress: Double(second) / Double(seconds)) }
+        if case .change(let ds, let di, _) = hold.evaluate(now: now, baseMph: 3.0, baseIncline: 0, limits: HeartRateHold.Limits(minMph: 1.5, maxMph: 3.8, maxIncline: 10), signalFresh: true) {
+            mph += ds
+            incline += di
+        }
+        if second > 600, abs(bpm - Double(hold.target)) > band + 4 { outside += 1 }
+    }
+    return (bpm, mph, incline, outside)
+}
+let cardioSim = simulateCardio(target: 140, band: 3.5, push: nil, seconds: 1500)
+check(abs(cardioSim.bpm - 140) <= 6 && cardioSim.outside < 150 && cardioSim.mph <= 3.8001 && cardioSim.mph >= 1.5 - 0.0001 && cardioSim.incline <= 10.0001,
+      "smart cardio hold ended at \(Int(cardioSim.bpm)) bpm, \(cardioSim.mph) mph, \(cardioSim.incline)%, \(cardioSim.outside) s far outside")
+let pushSim = simulateCardio(target: 128, band: 3.5, push: CardioPlan.Target(low: 125, high: 155), seconds: 1800)
+check(pushSim.bpm > 140 && pushSim.bpm < 158, "push me should end near the top of the range, ended at \(Int(pushSim.bpm))")
+// A heart rate that is already climbing into the band is left alone when anticipating
+var rising = HeartRateHold(target: 150, control: .speed, band: 3, anticipate: true)
+var risingPlain = HeartRateHold(target: 150, control: .speed)
+for second in 1...20 {
+    rising.add(bpm: 130 + second, at: smartStart.addingTimeInterval(Double(second)))
+    risingPlain.add(bpm: 130 + second, at: smartStart.addingTimeInterval(Double(second)))
+}
+check(rising.evaluate(now: smartStart.addingTimeInterval(20), baseMph: 3.0, baseIncline: 0, limits: wide, signalFresh: true) == .none,
+      "a heart rate climbing 1 bpm a second towards the target should not be pushed higher")
+check(risingPlain.evaluate(now: smartStart.addingTimeInterval(20), baseMph: 3.0, baseIncline: 0, limits: wide, signalFresh: true) != .none,
+      "without anticipation the same climb is answered with a step")
+
 // 6. Treadmill command rules (CommandPacer): replayed second by second, no Bluetooth
 let t0 = Date(timeIntervalSince1970: 1_000_000)
 func at(_ seconds: Double) -> Date { t0.addingTimeInterval(seconds) }
